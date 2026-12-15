@@ -31,6 +31,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
@@ -348,7 +350,35 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath("/../.." + secretPath, handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
-		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, handler);
+	}
+
+	@ParameterizedTest  // gh-33689
+	@ValueSource(strings = {
+			"%2E%2E/testsecret/secret.txt",
+			"..%2Ftestsecret%2Fsecret.txt",
+			"%2E%2E%2Ftestsecret%2Fsecret.txt",
+			"%252E%252E%252Ftestsecret%252Fsecret.txt",
+			"%252e%252e%252ftestsecret%252fsecret.txt",
+			"%2E%2E%252Ftestsecret%252Fsecret.txt",
+			"..%252ftestsecret%252fsecret.txt",
+			"test%252F%252E%252E%252F%252E%252E%252Ftestsecret%252Fsecret.txt"
+	})
+	public void shouldRejectEncodedTraversalPath(String requestPath) throws Exception {
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		testInvalidPath(requestPath, handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {
@@ -505,16 +535,34 @@ public class ResourceHttpRequestHandlerTests {
 	@Test  // CVE-2025-41242
 	public void processPathWithEncodedNonAsciiCharacters() {
 		// U+012E and U+012F must not be truncated to '.' and '/' while processing
-		// (processPath does not decode, encoded sequences are left as they are)
+		// (processPath decodes to reveal encoded "../" and normalizes the result)
 		assertThat(this.handler.processPath("x/%2e%2e/ĮĮįsecret%2Etxt"))
-				.isEqualTo("x/%2e%2e/ĮĮįsecret%2Etxt");
+				.isEqualTo("ĮĮįsecret.txt");
 		assertThat(this.handler.processPath("x//%252e%252e//ĮĮįsecret%2Etxt"))
-				.isEqualTo("x/%252e%252e/ĮĮįsecret%2Etxt");
+				.isEqualTo("ĮĮįsecret.txt");
 
 		assertThat(this.handler.processPath("x\\%2e%2e\\%20śpřìńġ.txt"))
-				.isEqualTo("x/%2e%2e/%20śpřìńġ.txt");
+				.isEqualTo(" śpřìńġ.txt");
 		assertThat(this.handler.processPath("x/%252e%252e/%20%C5%9Bp%C5%99%C3%AC%C5%84%C4%A1.txt"))
-				.isEqualTo("x/%252e%252e/%20%C5%9Bp%C5%99%C3%AC%C5%84%C4%A1.txt");
+				.isEqualTo(" śpřìńġ.txt");
+	}
+
+	@Test  // gh-33689
+	public void processPathWithEncodedPath() {
+		// Nothing revealed by decoding: input returned as is
+		assertThat(this.handler.processPath("/foo/a%20b.txt")).isSameAs("/foo/a%20b.txt");
+
+		// Path that cannot be decoded: rejected with an empty path
+		assertThat(this.handler.processPath("/%foo%/bar.txt")).isEmpty();
+		assertThat(this.handler.processPath("/foo/%2E%2E%/bar.txt")).isEmpty();
+
+		// Encoded "../" revealed by decoding: input normalized
+		assertThat(this.handler.processPath("/foo/%2E%2E/bar.txt")).isEqualTo("/bar.txt");
+		assertThat(this.handler.processPath("%2E%2E%2Fbar.txt")).isEqualTo("../bar.txt");
+
+		// Double encoded "../" revealed by decoding twice: input normalized
+		assertThat(this.handler.processPath("/foo/%252E%252E/bar.txt")).isEqualTo("/bar.txt");
+		assertThat(this.handler.processPath("%252E%252E%252Fbar.txt")).isEqualTo("../bar.txt");
 	}
 
 	@Test
