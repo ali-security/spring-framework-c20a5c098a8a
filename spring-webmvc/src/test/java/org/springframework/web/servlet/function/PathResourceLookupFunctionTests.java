@@ -151,6 +151,22 @@ class PathResourceLookupFunctionTests {
 		}
 	}
 
+	@Test
+	void fileSystemResourceEncodedPathTraversal(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("static"));
+		Files.write(locationDir.resolve("allowed.txt"), "allowed".getBytes(StandardCharsets.UTF_8));
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		FileSystemResource location = new FileSystemResource(locationDir.toString() + "/");
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		Optional<Resource> result = function.apply(initRequest("GET", "/resources/allowed.txt"));
+		assertThat(result.isPresent()).isTrue();
+
+		result = function.apply(initRequest("GET", "/resources/.%2F%2F..%2Fsecret.txt"));
+		assertThat(result.isPresent()).isFalse();
+	}
+
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
 		return new DefaultServerRequest(
 				PathPatternsTestUtils.initRequest(httpMethod, requestUri, true),
