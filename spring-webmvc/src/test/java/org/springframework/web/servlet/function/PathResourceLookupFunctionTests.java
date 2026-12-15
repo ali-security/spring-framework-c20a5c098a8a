@@ -17,13 +17,19 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.web.servlet.handler.PathPatternsTestUtils;
 
@@ -94,6 +100,55 @@ class PathResourceLookupFunctionTests {
 		assertThat(result.isPresent()).isTrue();
 
 		assertThat(result.get().getFile()).isEqualTo(defaultResource.getFile());
+	}
+
+	@Test  // CVE-2025-41242
+	void rejectsTraversalRevealedByDecodingNonAsciiCharacters(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(initRequest("GET", "/resources/response.txt"))).isPresent();
+
+		// U+012E and U+012F must not be truncated to '.' and '/' while decoding
+		// the path for the location.
+		// The lookup path reaches the function still encoded and is decoded once.
+		for (String path : Arrays.asList(
+				"ĮĮįsecret%2Etxt",
+				"%C4%AE%C4%AE%C4%AFsecret%2Etxt",
+				"x/../ĮĮįsecret%2Etxt",
+				"x/%2e%2e/ĮĮįsecret%2Etxt",
+				"x/%252e%252e/ĮĮįsecret%2Etxt",
+				"%25C4%25AE%25C4%25AE%25C4%25AFsecret%252Etxt")) {
+
+			ServerRequest request = initRequest("GET", "/resources/" + path);
+			assertThat(function.apply(request)).as(path).isEmpty();
+		}
+	}
+
+	@Test  // CVE-2025-41242
+	void fileSystemResourceLocationWithEncodedNonAsciiFilename(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Path file = locationFolder.resolve(" śpřìńġ.txt");
+		Files.write(file, "spring".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// The lookup path reaches the function still encoded and is decoded once
+		for (String path : Arrays.asList(
+				"%20śpřìńġ.txt",
+				"%20%C5%9Bp%C5%99%C3%AC%C5%84%C4%A1.txt")) {
+
+			ServerRequest request = initRequest("GET", "/resources/" + path);
+			Optional<Resource> result = function.apply(request);
+			assertThat(result).as(path).isPresent();
+			assertThat(result.get().getFile()).isEqualTo(file.toFile());
+		}
 	}
 
 	private ServerRequest initRequest(String httpMethod, String requestUri) {
